@@ -1171,6 +1171,9 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/winewayland-tell-the-steam-overlay-bridge-which-surface-shows-the-opengl-frames.patch"
 
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
+    echo "WINE: -LMDB- ntdll, server: allow oversized views with MEM_RESERVE (ValveSoftware/wine#339)"
+    apply_patch "../patches/wine-hotfixes/pending/ltb-ntdll-server-allow-oversized-views-with-MEM_RESERVE.patch"
+
     autoreconf -f
     ./tools/make_requests
 
