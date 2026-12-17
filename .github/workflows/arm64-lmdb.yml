@@ -1,5 +1,8 @@
 name: LMDB arm64 build
-on: workflow_dispatch
+on:
+  push:
+    branches: [lmdb]
+  workflow_dispatch:
 
 jobs:
   proton:
