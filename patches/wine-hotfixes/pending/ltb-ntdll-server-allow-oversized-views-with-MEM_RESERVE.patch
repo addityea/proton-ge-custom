@@ -40,59 +40,47 @@
                              &image_info, &version_res, &version_len, &nt_name, &exp_name );
      if (res) return res;
  
-@@ -3811,7 +3813,8 @@
+@@ -3811,7 +3813,11 @@
      if (*size_ptr)
      {
          size = *size_ptr;
 -        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
-+        if (size > full_size - offset.QuadPart && !(alloc_type & MEM_RESERVE))
++        if (size > full_size - offset.QuadPart && !(alloc_type & (MEM_RESERVE | MEM_COMMIT)))
++        {
++            FIXME( "lmdbfix: reject oversized view alloc_type=%x protect=%x size=%zx full=%s\n", alloc_type, protect, size, wine_dbgstr_longlong(full_size) );
 +            return STATUS_INVALID_VIEW_SIZE;
++        }
      }
      else
      {
-@@ -3824,6 +3827,11 @@
-         }
+@@ -3825,6 +3831,11 @@
      }
      if (!(size = ROUND_SIZE( 0, size, page_mask ))) return STATUS_INVALID_PARAMETER;  /* wrap-around */
-+
+ 
 +    if (commit_size > size && !(alloc_type & MEM_RESERVE)) return STATUS_INVALID_PARAMETER;
 +    FIXME( "lmdbfix: alloc_type=%x protect=%x sec_protect=%x commit_size=%lx size=%lx\n", alloc_type, protect, sec_protect, commit_size, size );
 +    if ((alloc_type & MEM_RESERVE) && !(sec_protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
 +        return STATUS_ACCESS_DENIED;
- 
++
      get_vprot_flags( protect, &vprot, FALSE );
      vprot |= sec_flags;
-@@ -3837,12 +3845,44 @@
+     if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
+@@ -3837,12 +3848,29 @@
      if (res) goto done;
  
      TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
 -    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
-+    if (size > full_size - offset.QuadPart && (alloc_type & MEM_RESERVE))
++    if (size > full_size - offset.QuadPart && (alloc_type & (MEM_RESERVE | MEM_COMMIT)))
 +    {
-+        /* oversized view of a file mapping (Windows sparse section semantics) */
-+        size_t file_part = ROUND_SIZE( 0, full_size - offset.QuadPart, page_mask );
-+        FIXME( "lmdbfix v2: oversize view size=%zx full=%s protect=%x vprot=%x base=%p\n", size, wine_dbgstr_longlong(full_size), protect, vprot, view->base );
-+        if ((protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
-+            !(sec_flags & SEC_RESERVE))
-+        {
-+            /* writable view: sparsely extend the file so that the whole view is backed */
-+            if (ftruncate( unix_handle, ROUND_SIZE( offset.QuadPart, size, page_mask )))
-+                ERR( "lmdbfix v2: ftruncate %s failed: %s\n", wine_dbgstr_longlong(offset.QuadPart), strerror(errno) );
-+            res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
-+            if (res == STATUS_SUCCESS) mprotect_range( view->base, size, VPROT_COMMITTED, 0 );
-+        }
-+        else
-+        {
-+            /* read-only view: map the file part, keep the rest as committed zero pages
-+               so that reads succeed and writes raise a proper exception */
-+            res = map_file_into_view( view, unix_handle, 0, file_part, offset.QuadPart, vprot, needs_close );
-+            if (res == STATUS_SUCCESS)
-+            {
-+                mprotect_range( view->base, file_part, VPROT_COMMITTED, 0 );
-+                if (file_part < size)
-+                    set_page_vprot_bits( (char *)view->base + file_part, size - file_part, VPROT_COMMITTED, 0 );
-+            }
-+        }
++        /* oversized view of a file mapping: emulate Windows sparse-section semantics by
++           sparsely extending the file and backing the whole range from the file.
++           the view is writable whenever the section itself is writable. */
++        FIXME( "lmdbfix v5: oversize view alloc_type=%x size=%zx full=%s protect=%x sec_protect=%x\n", alloc_type, size, wine_dbgstr_longlong(full_size), protect, sec_protect );
++        if (ftruncate( unix_handle, ROUND_SIZE( offset.QuadPart, size, page_mask )))
++            ERR( "lmdbfix v5: ftruncate to %s failed: %s\n", wine_dbgstr_longlong( ROUND_SIZE( offset.QuadPart, size, page_mask )), strerror(errno) );
++        if (sec_protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) vprot |= VPROT_WRITE;
++        res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++        if (res == STATUS_SUCCESS) mprotect_range( view->base, size, VPROT_COMMITTED, 0 );
 +    }
 +    else
 +    {
@@ -111,7 +99,15 @@
          SERVER_START_REQ( map_view )
          {
              req->mapping = wine_server_obj_handle( handle );
-@@ -4051,7 +4091,7 @@
+@@ -3865,6 +3893,7 @@
+     else delete_view( view );
+ 
+ done:
++    if (size >= 0x100000000ULL) FIXME( "lmdbfix status=%x size=%zx\n", res, size );
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (needs_close) close( unix_handle );
+     TRACE("status %#x.\n", res);
+@@ -4051,7 +4080,7 @@
                                       ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset )
  {
      mem_size_t full_size;
@@ -120,7 +116,7 @@
      HANDLE shared_file;
      struct pe_image_info *image_info = NULL;
      void *version_res;
-@@ -4060,7 +4100,7 @@
+@@ -4060,7 +4089,7 @@
      UNICODE_STRING nt_name;
      ANSI_STRING exp_name;
  
@@ -129,7 +125,7 @@
                                      &image_info, &version_res, &version_len, &nt_name, &exp_name )))
          return status;
  
-@@ -4101,7 +4141,7 @@
+@@ -4101,7 +4130,7 @@
  {
      unsigned int status;
      mem_size_t full_size;
@@ -138,7 +134,7 @@
      HANDLE shared_file;
      struct pe_image_info *image_info = NULL;
      void *version_res;
-@@ -4109,7 +4149,7 @@
+@@ -4109,7 +4138,7 @@
      UNICODE_STRING nt_name;
      ANSI_STRING exp_name;
  
@@ -147,6 +143,58 @@
                                      &image_info, &version_res, &version_len, &nt_name, &exp_name )))
          return status;
  
+@@ -5545,9 +5574,8 @@
+     else  /* commit the pages */
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+-        else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
+         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
+-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
++        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & (SEC_FILE|SEC_RESERVE)))
+         {
+             SERVER_START_REQ( add_mapping_committed_range )
+             {
+@@ -5598,6 +5626,8 @@
+ 
+     TRACE("%p %p %08lx %x %08x\n", process, *ret, *size_ptr, type, protect );
+ 
++    if ((char *)*ret + *size_ptr > (char *)0x300000000L && (char *)*ret < (char *)0x31000000000L)
++        FIXME( "lmdbfix alloc: base=%p size=%zx type=%x protect=%x\n", *ret, *size_ptr, type, protect );
+     if (!*size_ptr) return STATUS_INVALID_PARAMETER;
+     if (zero_bits > 21 && zero_bits < 32) return STATUS_INVALID_PARAMETER_3;
+     if (zero_bits > 32 && zero_bits < granularity_mask) return STATUS_INVALID_PARAMETER_3;
+@@ -5641,7 +5671,12 @@
+     else
+         limit = 0;
+ 
+-    return allocate_virtual_memory( ret, size_ptr, type, protect, 0, limit, 0, 0 );
++    {
++        unsigned int status = allocate_virtual_memory( ret, size_ptr, type, protect, 0, limit, 0, 0 );
++        if ((char *)*ret + *size_ptr > (char *)0x300000000L && (char *)*ret < (char *)0x31000000000L)
++            FIXME( "lmdbfix alloc status=%x base=%p size=%zx type=%x protect=%x\n", status, *ret, *size_ptr, type, protect );
++        return status;
++    }
+ }
+ 
+ 
+@@ -5896,6 +5931,8 @@
+ 
+     TRACE("%p %p %08lx %08x\n", process, addr, size, new_prot );
+ 
++    if ((char *)addr + size > (char *)0x300000000L && (char *)addr < (char *)0x31000000000L)
++        FIXME( "lmdbfix prot: addr=%p size=%zx new=%x\n", addr, size, new_prot );
+     if (!old_prot)
+         return STATUS_ACCESS_VIOLATION;
+ 
+@@ -6998,6 +7035,8 @@
+ {
+     static const ULONG type_mask = MEM_UNMAP_WITH_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER;
+ 
++    if ((char *)addr >= (char *)0x300000000L && (char *)addr < (char *)0x31000000000L)
++        FIXME( "lmdbfix unmap: addr=%p flags=%x\n", addr, flags );
+     if (flags & ~type_mask)
+     {
+         WARN( "Unsupported flags %#x.\n", flags );
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
 @@ -3228,6 +3228,7 @@
@@ -231,6 +279,38 @@
      {
          set_error( STATUS_INVALID_PARAMETER );
          goto done;
+@@ -1922,7 +1926,30 @@
+ {
+     struct memory_view *view = find_mapped_view( current->process, req->base );
+ 
+-    if (view) add_committed_range( view, req->offset, req->offset + req->size );
++    if (view)
++    {
++        if (view->flags & SEC_FILE)
++        {
++            struct stat st;
++            int unix_fd;
++
++            if ((unix_fd = get_unix_fd( view->fd )) == -1) return;
++            if (fstat( unix_fd, &st ) == -1)
++            {
++                file_set_error();
++                return;
++            }
++
++            if ((req->offset + req->size) <= st.st_size)
++                set_error( STATUS_ALREADY_COMMITTED );
++            else
++                grow_file( unix_fd, req->offset + req->size );
++        }
++        else
++        {
++            add_committed_range( view, req->offset, req->offset + req->size );
++        }
++    }
+ }
+ 
+ /* check if two memory maps are for the same file */
 --- a/server/protocol.def
 +++ b/server/protocol.def
 @@ -1917,6 +1917,7 @@
