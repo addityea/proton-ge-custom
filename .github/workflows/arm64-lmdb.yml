@@ -62,13 +62,11 @@ jobs:
       - name: Make LMDB-GE11-arm64
         working-directory: ./build
         run: |
-          # The arm64-llvm SDK image carries the arm64ec PE cross-toolchain in
-          # /opt/llvm-mingw/bin but leaves it out of PATH; wine's configure and
-          # the arm64ec PE rules need it. Append (not prepend: the directory
-          # also contains llvm-mingw builds of bare 'gcc'/aarch64-linux-gnu-gcc
-          # which must not shadow the distro toolchain). DOCKER_OPTS is passed
-          # verbatim to `docker run` by GE's Makefile.
-          make -j$(nproc) redist DOCKER_OPTS="-e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/llvm-mingw/bin"
+          # NOTE: do NOT override PATH here. The arm64-llvm image's default
+          # PATH already leads with /usr/lib/ccache and /opt/llvm-mingw/bin;
+          # overriding it flips make's 'cc --version|grep clang' probe to the
+          # GNU branch and breaks PE links (lld rejects GNU-ld-only flags).
+          make -j$(nproc) redist
 
       - name: Save cache
         id: ccache-save

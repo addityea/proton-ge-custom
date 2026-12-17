@@ -1,24 +1,32 @@
 From: Aditya Singh <dr.singhaditya@hotmail.com>
-Subject: [PATCH] build: strip binaries early, clang-safe variant
+Subject: [PATCH] build: drop debug info instead of early linker strip (arm64-safe)
 
-Same intent as 0001-build-strip-binaries-early.patch (drop debug info,
-strip output early to fit runner disks), but passes -s through LDFLAGS
-instead of CFLAGS. A bare -s in CFLAGS makes the clang-wrapped gcc in
-the arm64-llvm SteamRT image emit "argument unused during compilation",
-and meson feature probes run with -Werror=unused-command-line-argument,
-so every probe fails and dav1d's configure dies with "Atomics not
-supported". GNU ld and lld both accept -Wl,-s.
+Same intent as 0001-build-strip-binaries-early.patch (keep build trees small
+enough for runner disks), but without any linker strip flag.
+
+Why not the upstream patch: it puts a bare -s into CFLAGS. The clang-wrapped
+"gcc" in the arm64-llvm SteamRT image warns "argument unused during
+compilation", and meson feature probes run with -Werror=unused-command-line-
+argument, so every probe fails (dav1d dies with "Atomics not supported").
+
+Why not -Wl,-s in LDFLAGS either: wine's configure probes PE targets with the
+bare clang from --with-mingw=clang, whose lld-link frontend rejects "-s"
+("lld-link: error: ignoring unknown argument '-s'"), which makes wine
+configure report "arm64ec PE cross-compiler not found".
+
+Removing -ggdb achieves the same disk savings up front: nothing is asked to
+emit debug info, so nothing needs stripping at link time. Release-stripping
+still happens at install via GE's own install-strip (objcopy --strip-debug).
 
 --- a/Makefile.in
 +++ b/Makefile.in
-@@ -57,7 +57,8 @@
+@@ -57,7 +57,7 @@
  i386_CFLAGS    := -mstackrealign -march=nocona -mtune=core-avx2 -mfpmath=sse
  x86_64_CFLAGS  := -mcmodel=small -march=nocona -mtune=core-avx2 -mfpmath=sse
  
  CFLAGS  = -O2 -fwrapv -fno-strict-aliasing
 -CFLAGS += -ggdb -ffunction-sections -fdata-sections -fno-omit-frame-pointer
 +CFLAGS += -ffunction-sections -fdata-sections -fno-omit-frame-pointer
-+LDFLAGS += -Wl,-s
  CFLAGS += -ffile-prefix-map=$(CCACHE_BASEDIR)=.
  
  ifneq ($(SUPPRESS_WARNINGS),)
