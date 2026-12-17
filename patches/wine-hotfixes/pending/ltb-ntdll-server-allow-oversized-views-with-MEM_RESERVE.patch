@@ -86,18 +86,19 @@ index 2ef76c9..75acc6f 100644
      }
      else
      {
-@@ -3825,6 +3828,10 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3825,6 +3828,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      }
      if (!(size = ROUND_SIZE( 0, size, page_mask ))) return STATUS_INVALID_PARAMETER;  /* wrap-around */
  
 +    if (commit_size > size && !(alloc_type & MEM_RESERVE)) return STATUS_INVALID_PARAMETER;
++    FIXME( "lmdbfix: alloc_type=%x protect=%x sec_protect=%x commit_size=%lx size=%lx\n", alloc_type, protect, sec_protect, commit_size, size );
 +    if ((alloc_type & MEM_RESERVE) && !(sec_protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
 +        return STATUS_ACCESS_DENIED;
 +
      get_vprot_flags( protect, &vprot, FALSE );
      vprot |= sec_flags;
      if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
-@@ -3837,12 +3844,20 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+@@ -3837,12 +3844,21 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
      if (res) goto done;
  
      TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
@@ -110,6 +111,7 @@ index 2ef76c9..75acc6f 100644
 +        if (res == STATUS_SUCCESS)
 +        {
 +            mprotect_range( view->base, map_size, VPROT_COMMITTED, 0 );
++            FIXME( "lmdbfix: window map_size=%zx view_size=%zx full_size=%s vprot=%x base=%p\n", map_size, size, wine_dbgstr_longlong(full_size), vprot, view->base );
 +            if (map_size < size)
 +                set_page_vprot_bits( (char *)view->base + map_size, size - map_size, 0, VPROT_COMMITTED );
 +        }
