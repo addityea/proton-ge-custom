@@ -1,0 +1,82 @@
+name: LMDB arm64 build
+on: workflow_dispatch
+
+jobs:
+  proton:
+    name: Build LMDB-GE11-arm64
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Cleanup disk space
+        uses: endersonmenezes/free-disk-space@v3
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_codeql: true
+          remove_docker_images: true
+          remove_swap: true
+          remove_packages: |
+            azure-cli google-cloud-cli google-chrome-stable firefox microsoft-edge-stable
+            postgresql* mysql* php* temurin-* *llvm* clang* mono-devel powershell dotnet-sdk-*
+          remove_folders: |
+            /usr/share/swift /usr/share/miniconda /usr/local/lib/node_modules
+            /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia*
+            /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle /usr/share/az*
+            /usr/local/.ghcup
+
+      - name: Prepare host
+        run: sudo apt update && sudo apt-get install -y ccache fontforge-nox
+
+      - name: Restore cache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-proton-arm64-${{ github.run_id }}
+          restore-keys: |
+            ccache-proton-arm64
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: false
+
+      - name: Patch
+        run: |
+          git submodule update --init --filter=tree:0 --recursive
+          ./patches/protonprep-valve-staging.sh || true
+          patch -Np1 -i ./.github/patches/0001-build-strip-binaries-early.patch
+          mkdir ./build
+
+      - name: Configure
+        working-directory: ./build
+        run: |
+          ../configure.sh --build-name=LMDB-GE11-arm64 --target-arch=arm64 --container-engine=docker
+
+      - name: Make LMDB-GE11-arm64
+        working-directory: ./build
+        run: |
+          make -j$(nproc) redist
+
+      - name: Save cache
+        id: ccache-save
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+
+      - name: Upload artifact LMDB-GE11-arm64.tar.gz
+        uses: actions/upload-artifact@v5
+        with:
+          name: LMDB-GE11-arm64.tar.gz
+          path: ./build/LMDB-GE11-arm64.tar.gz
+
+      - name: Upload artifact LMDB-GE11-arm64.sha512sum
+        uses: actions/upload-artifact@v5
+        with:
+          name: LMDB-GE11-arm64.sha512sum
+          path: ./build/LMDB-GE11-arm64.sha512sum
