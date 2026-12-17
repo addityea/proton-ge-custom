@@ -1,28 +1,22 @@
 From: Aditya Singh <dr.singhaditya@hotmail.com>
-Subject: [PATCH] build: drop debug info instead of early linker strip (arm64-safe)
+Subject: [PATCH] build: arm64-llvm safe flags (no early linker strip, no -Wpragma-pack)
 
-Same intent as 0001-build-strip-binaries-early.patch (keep build trees small
-enough for runner disks), but without any linker strip flag.
+Two arm64-specific build fixes for the arm64-llvm SteamRT image:
 
-Why not the upstream patch: it puts a bare -s into CFLAGS. The clang-wrapped
-"gcc" in the arm64-llvm SteamRT image warns "argument unused during
-compilation", and meson feature probes run with -Werror=unused-command-line-
-argument, so every probe fails (dav1d dies with "Atomics not supported").
-
-Why not -Wl,-s in LDFLAGS either: wine's configure probes PE targets with the
-bare clang from --with-mingw=clang, whose lld-link frontend rejects "-s"
-("lld-link: error: ignoring unknown argument '-s'"), which makes wine
-configure report "arm64ec PE cross-compiler not found".
-
-Removing -ggdb achieves the same disk savings up front: nothing is asked to
-emit debug info, so nothing needs stripping at link time. Release-stripping
-still happens at install via GE's own install-strip (objcopy --strip-debug).
+1) Disk-size strategy: drop -ggdb instead of the upstream patch's bare
+-s in CFLAGS. A bare -s in CFLAGS makes the clang-wrapped "gcc" warn
+"argument unused during compilation" and meson probes run with
+-Werror=unused-command-line-argument (dav1d dies with the misleading
+"Atomics not supported"). Putting -s in LDFLAGS fails differently:
+wine's PE configure probes link with bare clang + lld-link, and
+lld-link rejects "-s" ("arm64ec PE cross-compiler not found").
+Removing -ggdb needs no linker flag at all; release-stripping still
+happens at install via GE's install-strip (llvm-objcopy).
 
 --- a/Makefile.in
 +++ b/Makefile.in
 @@ -57,7 +57,7 @@
- i386_CFLAGS    := -mstackrealign -march=nocona -mtune=core-avx2 -mfpmath=sse
- x86_64_CFLAGS  := -mcmodel=small -march=nocona -mtune=core-avx2 -mfpmath=sse
+ arm64ec_CFLAGS := -march=armv8.2-a -mtune=cortex-x3
  
  CFLAGS  = -O2 -fwrapv -fno-strict-aliasing
 -CFLAGS += -ggdb -ffunction-sections -fdata-sections -fno-omit-frame-pointer
