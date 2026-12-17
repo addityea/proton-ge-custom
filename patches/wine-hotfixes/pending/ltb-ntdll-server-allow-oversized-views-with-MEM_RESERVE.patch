@@ -1,0 +1,259 @@
+From 593c8e77d2b33cdf4adf21942f44233af4e58e89 Mon Sep 17 00:00:00 2001
+From: Aditya Singh <dr.singhaditya@hotmail.com>
+Date: Thu, 17 Dec 2026 13:11:40 +0100
+Subject: [PATCH] ntdll, server: allow oversized views with MEM_RESERVE
+
+PoE 2 (and any LMDB-based cache) maps a section far larger than the
+backing file with MEM_RESERVE. Wine rejects this with
+STATUS_INVALID_VIEW_SIZE and LMDB reports 'Access denied'
+(ValveSoftware/wine#339). Port of Jason Donenfeld's wine-devel series
+'ntdll, server: allow oversized views with MEM_RESERVE' (2026-04-13)
+onto the staged GE-Proton11-19 Wine tree: carry the mapping's initial
+page protection through the create_mapping request / get_mapping_info
+reply, allow oversized views only for MEM_RESERVE with a writable
+section protection, map only the file-backed window and clear the
+committed bits past EOF, and relax the server-side map_view bound.
+---
+ dlls/ntdll/unix/sync.c    |  1 +
+ dlls/ntdll/unix/virtual.c | 43 ++++++++++++++++++++++++++-------------
+ server/mapping.c          | 16 +++++++++------
+ server/protocol.def       |  2 ++
+ 4 files changed, 42 insertions(+), 20 deletions(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 0e57c34..bf235e8 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3228,6 +3228,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+         req->flags       = sec_flags;
+         req->file_handle = wine_server_obj_handle( file );
+         req->file_access = file_access;
++        req->protect     = protect;
+         req->size        = size ? size->QuadPart : 0;
+         wine_server_add_data( req, objattr, len );
+         ret = wine_server_call( req );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 2ef76c9..75acc6f 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3530,9 +3530,10 @@ done:
+  *             get_mapping_info
+  */
+ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
+-                                      mem_size_t *full_size, HANDLE *shared_file,
+-                                      struct pe_image_info **info, void **version_res,
+-                                      ULONG *version_len, UNICODE_STRING *nt_name, ANSI_STRING *exp_name )
++                                      unsigned int *sec_protect, mem_size_t *full_size,
++                                      HANDLE *shared_file, struct pe_image_info **info,
++                                      void **version_res, ULONG *version_len,
++                                      UNICODE_STRING *nt_name, ANSI_STRING *exp_name )
+ {
+     struct pe_image_info *image_info;
+     SIZE_T namelen, total, size = 2048;
+@@ -3549,6 +3550,7 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
+             wine_server_set_reply( req, image_info, size );
+             status = wine_server_call( req );
+             *sec_flags   = reply->flags;
++            *sec_protect = reply->protect;
+             *full_size   = reply->size;
+             namelen      = reply->name_len;
+             *version_len = reply->ver_len;
+@@ -3750,7 +3752,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     ANSI_STRING exp_name;
+     void *base;
+     int unix_handle = -1, needs_close;
+-    unsigned int vprot, sec_flags;
++    unsigned int vprot, sec_flags, sec_protect;
+     struct file_view *view;
+     HANDLE shared_file;
+     LARGE_INTEGER offset;
+@@ -3778,7 +3780,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+         return STATUS_INVALID_PAGE_PROTECTION;
+     }
+ 
+-    res = get_mapping_info( handle, access, &sec_flags, &full_size, &shared_file,
++    res = get_mapping_info( handle, access, &sec_flags, &sec_protect, &full_size, &shared_file,
+                             &image_info, &version_res, &version_len, &nt_name, &exp_name );
+     if (res) return res;
+ 
+@@ -3811,7 +3813,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     if (*size_ptr)
+     {
+         size = *size_ptr;
+-        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
++        if (size > full_size - offset.QuadPart && !(alloc_type & MEM_RESERVE))
++            return STATUS_INVALID_VIEW_SIZE;
+     }
+     else
+     {
+@@ -3825,6 +3828,10 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     }
+     if (!(size = ROUND_SIZE( 0, size, page_mask ))) return STATUS_INVALID_PARAMETER;  /* wrap-around */
+ 
++    if (commit_size > size && !(alloc_type & MEM_RESERVE)) return STATUS_INVALID_PARAMETER;
++    if ((alloc_type & MEM_RESERVE) && !(sec_protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
++        return STATUS_ACCESS_DENIED;
++
+     get_vprot_flags( protect, &vprot, FALSE );
+     vprot |= sec_flags;
+     if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
+@@ -3837,12 +3844,20 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     if (res) goto done;
+ 
+     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+-    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++    {
++        size_t map_size = size;
++        if (size > full_size - offset.QuadPart)
++            map_size = ROUND_SIZE( 0, full_size - offset.QuadPart, page_mask );
++        res = map_file_into_view( view, unix_handle, 0, map_size, offset.QuadPart, vprot, needs_close );
++        if (res == STATUS_SUCCESS)
++        {
++            mprotect_range( view->base, map_size, VPROT_COMMITTED, 0 );
++            if (map_size < size)
++                set_page_vprot_bits( (char *)view->base + map_size, size - map_size, 0, VPROT_COMMITTED );
++        }
++    }
+     if (res == STATUS_SUCCESS)
+     {
+-        /* file mappings must always be accessible */
+-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+-
+         SERVER_START_REQ( map_view )
+         {
+             req->mapping = wine_server_obj_handle( handle );
+@@ -4051,7 +4066,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
+                                      ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset )
+ {
+     mem_size_t full_size;
+-    unsigned int sec_flags;
++    unsigned int sec_flags, sec_protect;
+     HANDLE shared_file;
+     struct pe_image_info *image_info = NULL;
+     void *version_res;
+@@ -4060,7 +4075,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
+     UNICODE_STRING nt_name;
+     ANSI_STRING exp_name;
+ 
+-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &shared_file,
++    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &sec_protect, &full_size, &shared_file,
+                                     &image_info, &version_res, &version_len, &nt_name, &exp_name )))
+         return status;
+ 
+@@ -4101,7 +4116,7 @@ NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size, SECTIO
+ {
+     unsigned int status;
+     mem_size_t full_size;
+-    unsigned int sec_flags;
++    unsigned int sec_flags, sec_protect;
+     HANDLE shared_file;
+     struct pe_image_info *image_info = NULL;
+     void *version_res;
+@@ -4109,7 +4124,7 @@ NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size, SECTIO
+     UNICODE_STRING nt_name;
+     ANSI_STRING exp_name;
+ 
+-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &shared_file,
++    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &sec_protect, &full_size, &shared_file,
+                                     &image_info, &version_res, &version_len, &nt_name, &exp_name )))
+         return status;
+ 
+diff --git a/server/mapping.c b/server/mapping.c
+index 238165e..947bcca 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -164,6 +164,7 @@ struct mapping
+     struct object        obj;        /* object header */
+     mem_size_t           size;       /* mapping size */
+     unsigned int         flags;      /* SEC_* flags */
++    unsigned int         protect;    /* initial page protection */
+     struct fd           *fd;         /* fd for mapped file */
+     struct pe_image_info image;      /* image info (for PE image mapping) */
+     struct ranges       *committed;  /* list of committed ranges in this mapping */
+@@ -1185,7 +1186,8 @@ static unsigned int get_mapping_flags( obj_handle_t handle, unsigned int flags )
+ 
+ static struct mapping *create_mapping( struct object *root, const struct unicode_str *name,
+                                        unsigned int attr, mem_size_t size, unsigned int flags,
+-                                       obj_handle_t handle, unsigned int file_access,
++                                       unsigned int protect, obj_handle_t handle,
++                                       unsigned int file_access,
+                                        const struct security_descriptor *sd )
+ {
+     struct mapping *mapping;
+@@ -1200,6 +1202,7 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
+         return mapping;  /* Nothing else to do */
+ 
+     mapping->size        = size;
++    mapping->protect     = protect;
+     mapping->fd          = NULL;
+     mapping->shared      = NULL;
+     mapping->committed   = NULL;
+@@ -1494,7 +1497,7 @@ struct mapping *create_session_mapping( struct object *root, const struct unicod
+     size_t size = max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 );
+ 
+     size = round_size( size, host_page_mask );
+-    return create_mapping( root, name, attr, size, SEC_COMMIT, 0, access, sd );
++    return create_mapping( root, name, attr, size, SEC_COMMIT, PAGE_READWRITE, 0, access, sd );
+ }
+ 
+ void set_session_mapping( struct mapping *mapping )
+@@ -1647,7 +1650,8 @@ struct object *create_user_data_mapping( struct object *root, const struct unico
+     struct mapping *mapping;
+ 
+     if (!(mapping = create_mapping( root, name, attr, sizeof(KUSER_SHARED_DATA),
+-                                    SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
++                                    SEC_COMMIT, PAGE_READWRITE, 0,
++                                    FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
+     ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
+     if (ptr != MAP_FAILED) user_shared_data = ptr;
+     return &mapping->obj;
+@@ -1665,7 +1669,7 @@ DECL_HANDLER(create_mapping)
+     if (!objattr) return;
+ 
+     if ((mapping = create_mapping( root, &name, objattr->attributes, req->size, req->flags,
+-                                   req->file_handle, req->file_access, sd )))
++                                   req->protect, req->file_handle, req->file_access, sd )))
+     {
+         if (get_error() == STATUS_OBJECT_NAME_EXISTS)
+             reply->handle = alloc_handle( current->process, &mapping->obj, req->access, objattr->attributes );
+@@ -1696,6 +1700,7 @@ DECL_HANDLER(get_mapping_info)
+ 
+     reply->size    = mapping->size;
+     reply->flags   = mapping->flags;
++    reply->protect = mapping->protect;
+ 
+     if (mapping->flags & SEC_IMAGE)
+     {
+@@ -1771,8 +1776,7 @@ DECL_HANDLER(map_view)
+ 
+     if ((mapping->flags & SEC_IMAGE) ||
+         req->start >= mapping->size ||
+-        req->start + req->size < req->start ||
+-        req->start + req->size > round_size( mapping->size, page_mask ))
++        req->start + req->size < req->start)
+     {
+         set_error( STATUS_INVALID_PARAMETER );
+         goto done;
+diff --git a/server/protocol.def b/server/protocol.def
+index f177549..e909476 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1917,6 +1917,7 @@ enum server_fd_type
+     unsigned int access;        /* wanted access rights */
+     unsigned int flags;         /* SEC_* flags */
+     unsigned int file_access;   /* file access rights */
++    unsigned int protect;       /* initial page protection */
+     mem_size_t   size;          /* mapping size */
+     obj_handle_t file_handle;   /* file handle */
+     VARARG(objattr,object_attributes); /* object attributes */
+@@ -1943,6 +1944,7 @@ enum server_fd_type
+ @REPLY
+     mem_size_t   size;          /* mapping size */
+     unsigned int flags;         /* SEC_* flags */
++    unsigned int protect;       /* initial page protection */
+     obj_handle_t shared_file;   /* shared mapping file handle */
+     data_size_t  name_len;      /* length of file name  */
+     data_size_t  ver_len;       /* length of version resource  */
+-- 
+2.54.0 (Apple Git-157)
+
