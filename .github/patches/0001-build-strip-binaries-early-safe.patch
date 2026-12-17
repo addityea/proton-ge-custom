@@ -1,0 +1,24 @@
+From: Aditya Singh <dr.singhaditya@hotmail.com>
+Subject: [PATCH] build: strip binaries early, clang-safe variant
+
+Same intent as 0001-build-strip-binaries-early.patch (drop debug info,
+strip output early to fit runner disks), but passes -s through LDFLAGS
+instead of CFLAGS. A bare -s in CFLAGS makes the clang-wrapped gcc in
+the arm64-llvm SteamRT image emit "argument unused during compilation",
+and meson feature probes run with -Werror=unused-command-line-argument,
+so every probe fails and dav1d's configure dies with "Atomics not
+supported". GNU ld and lld both accept -Wl,-s.
+
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -57,7 +57,8 @@
+ i386_CFLAGS    := -mstackrealign -march=nocona -mtune=core-avx2 -mfpmath=sse
+ x86_64_CFLAGS  := -mcmodel=small -march=nocona -mtune=core-avx2 -mfpmath=sse
+ 
+ CFLAGS  = -O2 -fwrapv -fno-strict-aliasing
+-CFLAGS += -ggdb -ffunction-sections -fdata-sections -fno-omit-frame-pointer
++CFLAGS += -ffunction-sections -fdata-sections -fno-omit-frame-pointer
++LDFLAGS += -Wl,-s
+ CFLAGS += -ffile-prefix-map=$(CCACHE_BASEDIR)=.
+ 
+ ifneq ($(SUPPRESS_WARNINGS),)

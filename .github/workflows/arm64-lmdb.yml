@@ -51,7 +51,7 @@ jobs:
         run: |
           git submodule update --init --filter=tree:0 --recursive
           ./patches/protonprep-valve-staging.sh || true
-          patch -Np1 -i ./.github/patches/0001-build-strip-binaries-early.patch
+          patch -Np1 -i ./.github/patches/0001-build-strip-binaries-early-safe.patch
           mkdir ./build
 
       - name: Configure
